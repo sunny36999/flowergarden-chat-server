@@ -463,6 +463,8 @@ def ensure_account_db() -> bool:
                     ADD COLUMN IF NOT EXISTS pet_eggs INTEGER NOT NULL DEFAULT 0
                     """
                 )
+                cur.execute("""ALTER TABLE admin_reward_sends
+                    ADD COLUMN IF NOT EXISTS flower_coupons INTEGER NOT NULL DEFAULT 0 CHECK (flower_coupons >= 0)""")
 
                 cur.execute(
                     """
@@ -532,6 +534,8 @@ def ensure_account_db() -> bool:
                     ADD COLUMN IF NOT EXISTS pet_eggs INTEGER NOT NULL DEFAULT 0
                     """
                 )
+                cur.execute("""ALTER TABLE gift_coupons
+                    ADD COLUMN IF NOT EXISTS flower_coupons INTEGER NOT NULL DEFAULT 0 CHECK (flower_coupons >= 0)""")
                 cur.execute(
                     """
                     CREATE TABLE IF NOT EXISTS gift_coupon_claims (
@@ -3596,6 +3600,7 @@ def normalize_admin_reward_payload(payload: dict):
         return max(0, min(maximum, value))
 
     rewards = {
+        "flower_coupons": read_int("flower_coupons", ADMIN_REWARD_MAX_ITEM_COUNT),
         "king_water_drops": read_int(
             "king_water_drops", ADMIN_REWARD_MAX_ITEM_COUNT
         ),
@@ -3850,13 +3855,13 @@ def create_admin_reward_send(
                         pet_eggs,
                         note,
                         recipient_count,
-                        created_at
+                        created_at, flower_coupons
                     )
                     VALUES (
                         %s, %s, %s, %s,
                         %s, %s, %s, %s, %s,
                         %s, %s, %s,
-                        %s, %s, NOW()
+                        %s, %s, NOW(), %s
                     )
                     RETURNING send_id
                     """,
@@ -3875,6 +3880,7 @@ def create_admin_reward_send(
                         int(rewards["pet_eggs"]),
                         note,
                         len(receiver_ids),
+                        int(rewards.get("flower_coupons", 0)),
                     ),
                 )
                 send_row = cur.fetchone()
@@ -3947,7 +3953,7 @@ def load_admin_reward_history(limit: int = 100):
                         s.created_at,
                         COUNT(d.delivery_id) FILTER (
                             WHERE d.delivered_at IS NOT NULL
-                        ) AS delivered_count
+                        ) AS delivered_count, s.flower_coupons
                     FROM admin_reward_sends s
                     LEFT JOIN admin_reward_deliveries d
                       ON d.send_id = s.send_id
@@ -3981,6 +3987,7 @@ def load_admin_reward_history(limit: int = 100):
                         "recipient_count": int(row[13]),
                         "time_text": format_guestbook_time(created_at),
                         "delivered_count": int(row[15] or 0),
+                        "flower_coupons": int(row[16]),
                     })
         return items, ""
     except Exception as exc:
@@ -3991,7 +3998,7 @@ def load_admin_reward_history(limit: int = 100):
         return [], "admin_reward_history_db_error"
 
 
-def load_operator_reward_inbox(receiver_user_id: str):
+def load_operator_reward_inbox(receiver_user_id: str, supports_flower_coupons: bool = False):
     rewards = []
     try:
         with get_account_db_connection() as conn:
@@ -4010,16 +4017,17 @@ def load_operator_reward_inbox(receiver_user_id: str):
                         s.choice_seed_coupons,
                         s.pet_eggs,
                         s.note,
-                        s.created_at
+                        s.created_at, s.flower_coupons
                     FROM admin_reward_deliveries d
                     JOIN admin_reward_sends s
                       ON s.send_id = d.send_id
                     WHERE d.receiver_user_id = %s
                       AND d.delivered_at IS NULL
+                      AND (%s OR s.flower_coupons = 0)
                     ORDER BY s.created_at ASC, d.delivery_id ASC
                     LIMIT 100
                     """,
-                    (receiver_user_id,),
+                    (receiver_user_id, supports_flower_coupons),
                 )
                 for row in cur.fetchall():
                     rewards.append({
@@ -4035,6 +4043,7 @@ def load_operator_reward_inbox(receiver_user_id: str):
                         "pet_eggs": int(row[9]),
                         "note": str(row[10]),
                         "time_text": format_guestbook_time(row[11]),
+                        "flower_coupons": int(row[12]),
                     })
         return rewards, ""
     except Exception as exc:
@@ -4045,21 +4054,28 @@ def load_operator_reward_inbox(receiver_user_id: str):
         return [], "operator_reward_inbox_db_error"
 
 
-def ack_operator_reward_delivery(receiver_user_id: str, delivery_id: int):
+def ack_operator_reward_delivery(receiver_user_id: str, delivery_id: int, supports_flower_coupons: bool = False):
     try:
         with get_account_db_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE admin_reward_deliveries
-                    SET delivered_at = COALESCE(delivered_at, NOW())
-                    WHERE delivery_id = %s
-                      AND receiver_user_id = %s
-                    RETURNING send_id, delivered_at
-                    """,
-                    (delivery_id, receiver_user_id),
-                )
+                cur.execute("""SELECT d.send_id,d.delivered_at,s.flower_coupons
+                    FROM admin_reward_deliveries d JOIN admin_reward_sends s ON s.send_id=d.send_id
+                    WHERE d.delivery_id=%s AND d.receiver_user_id=%s FOR UPDATE OF d""",
+                    (delivery_id, receiver_user_id))
                 row = cur.fetchone()
+                if row is None:
+                    return False, "delivery_not_found"
+                amount = int(row[2])
+                if amount > 0 and not supports_flower_coupons:
+                    return False, "client_update_required"
+                if row[1] is None:
+                    if amount > 0:
+                        cur.execute("""INSERT INTO duel_coupon_wallets(user_id,balance,updated_at)
+                            VALUES(%s,%s,NOW()) ON CONFLICT(user_id) DO UPDATE SET
+                            balance=duel_coupon_wallets.balance+EXCLUDED.balance,updated_at=NOW()""",
+                            (receiver_user_id,amount))
+                    cur.execute("""UPDATE admin_reward_deliveries SET delivered_at=NOW()
+                        WHERE delivery_id=%s AND receiver_user_id=%s""", (delivery_id,receiver_user_id))
             conn.commit()
 
         if row is None:
@@ -4157,10 +4173,10 @@ def create_admin_coupon(
                         starts_at,
                         ends_at,
                         enabled,
-                        created_at
+                        created_at, flower_coupons
                     ) VALUES (
                         %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        %s, %s, %s, TRUE, NOW()
+                        %s, %s, %s, TRUE, NOW(), %s
                     )
                     RETURNING coupon_id
                     """,
@@ -4178,6 +4194,7 @@ def create_admin_coupon(
                         note,
                         start_dt,
                         end_dt,
+                        int(rewards.get("flower_coupons", 0)),
                     ),
                 )
                 coupon_id = int(cur.fetchone()[0])
@@ -4214,7 +4231,7 @@ def list_admin_coupons(limit: int = 100):
                         c.ends_at,
                         c.enabled,
                         c.created_at,
-                        COUNT(cl.user_id) AS claim_count
+                        COUNT(cl.user_id) AS claim_count, c.flower_coupons
                     FROM gift_coupons c
                     LEFT JOIN gift_coupon_claims cl
                       ON cl.coupon_id = c.coupon_id
@@ -4263,6 +4280,7 @@ def list_admin_coupons(limit: int = 100):
                 "created_at": row[15].isoformat() if row[15] else "",
                 "created_at_text": format_coupon_kst(row[15]),
                 "claim_count": int(row[16]),
+                "flower_coupons": int(row[17]),
             })
         return items, ""
     except Exception as exc:
@@ -4321,7 +4339,7 @@ def redeem_gift_coupon(receiver_user_id: str, raw_code: str):
                         note,
                         starts_at,
                         ends_at,
-                        enabled
+                        enabled, flower_coupons
                     FROM gift_coupons
                     WHERE code = %s
                     FOR UPDATE
@@ -4385,6 +4403,7 @@ def redeem_gift_coupon(receiver_user_id: str, raw_code: str):
                     "random_seed_coupons": int(coupon[8]),
                     "choice_seed_coupons": int(coupon[9]),
                     "pet_eggs": int(coupon[10]),
+                    "flower_coupons": int(coupon[15]),
                 }
 
                 # 쿠폰 보상도 기존 운영자 선물함 delivery로 만들어
@@ -4406,11 +4425,11 @@ def redeem_gift_coupon(receiver_user_id: str, raw_code: str):
                         pet_eggs,
                         note,
                         recipient_count,
-                        created_at
+                        created_at, flower_coupons
                     ) VALUES (
                         'user', %s, %s, %s,
                         %s, %s, %s, %s, %s, %s, %s, %s,
-                        %s, 1, NOW()
+                        %s, 1, NOW(), %s
                     )
                     RETURNING send_id
                     """,
@@ -4427,6 +4446,7 @@ def redeem_gift_coupon(receiver_user_id: str, raw_code: str):
                         rewards["choice_seed_coupons"],
                         rewards["pet_eggs"],
                         str(coupon[11] or "")[:120],
+                        rewards["flower_coupons"],
                     ),
                 )
                 send_id = int(cur.fetchone()[0])
@@ -5350,7 +5370,8 @@ async def handle_operator_reward_inbox(ws, _payload: dict):
 
     state = clients[ws]
     rewards, error_code = load_operator_reward_inbox(
-        str(state.get("account_user_id", ""))
+        str(state.get("account_user_id", "")),
+        _payload.get("supports_flower_coupons") is True,
     )
     await send_json(
         ws,
@@ -5388,6 +5409,7 @@ async def handle_operator_reward_ack(ws, payload: dict):
     ok, code = ack_operator_reward_delivery(
         str(state.get("account_user_id", "")),
         delivery_id,
+        payload.get("supports_flower_coupons") is True,
     )
     await send_json(
         ws,
@@ -7432,9 +7454,9 @@ def _duel_team_wins(cur, season, official_only=False):
     official = ' AND d.settlement_eligible' if official_only else ''
     cur.execute(f'''SELECT m.winning_faction,COUNT(*) FROM duel_match_results m
         WHERE m.season_key=%s AND m.winning_faction IS NOT NULL
-        AND EXISTS (SELECT 1 FROM duel_player_results d WHERE d.match_id=m.match_id
+        AND EXISTS (SELECT 1 FROM duel_player_results d JOIN gardener_accounts a ON a.user_id=d.user_id WHERE d.match_id=m.match_id AND a.garden_number<>%s
             AND d.completed_normally AND d.score>0{official})
-        GROUP BY m.winning_faction''', (season,))
+        GROUP BY m.winning_faction''', (season,ADMIN_GARDEN_NUMBER))
     sides = {str(row[0]): int(row[1]) for row in cur.fetchall()}
     return sides.get('red', 0), sides.get('blue', 0)
 
@@ -7445,9 +7467,9 @@ def _duel_season_rank_rows(cur, season, category, official_only=False):
     official = ' AND d.settlement_eligible' if official_only else ''
     cur.execute(f'''SELECT d.user_id,a.nickname,{metric}::bigint AS metric
         FROM duel_player_results d JOIN gardener_accounts a ON a.user_id=d.user_id
-        WHERE d.season_key=%s AND d.completed_normally AND d.score>0{official}
+        WHERE d.season_key=%s AND a.garden_number<>%s AND d.completed_normally AND d.score>0{official}
         GROUP BY d.user_id,a.nickname HAVING {metric}>0
-        ORDER BY metric DESC,a.nickname ASC,d.user_id ASC LIMIT 3''', (season,))
+        ORDER BY metric DESC,a.nickname ASC,d.user_id ASC LIMIT 3''', (season,ADMIN_GARDEN_NUMBER))
     return cur.fetchall()
 
 
@@ -7491,9 +7513,9 @@ def _duel_settle_closed_seasons():
                     (season,red,blue))
                 if cur.fetchone() is None:
                     continue
-                cur.execute('''SELECT user_id,faction,COUNT(*) FROM duel_player_results
-                    WHERE season_key=%s AND completed_normally AND score>0 AND settlement_eligible
-                    GROUP BY user_id,faction ORDER BY user_id,faction''', (season,))
+                cur.execute('''SELECT d.user_id,d.faction,COUNT(*) FROM duel_player_results d JOIN gardener_accounts a ON a.user_id=d.user_id
+                    WHERE d.season_key=%s AND a.garden_number<>%s AND d.completed_normally AND d.score>0 AND d.settlement_eligible
+                    GROUP BY d.user_id,d.faction ORDER BY d.user_id,d.faction''', (season,ADMIN_GARDEN_NUMBER))
                 for uid, faction, count in cur.fetchall():
                     _duel_credit_season_award(cur,season,uid,faction,int(count)*_duel_team_rate(red,blue,faction))
                 for category in ('wins','score'):
@@ -8245,7 +8267,7 @@ async def handle_client(ws):
                 await handle_admin_reward_send(ws, payload)
 
             elif msg_type == "admin_duel_coupon_grant":
-                await handle_admin_duel_coupon_grant(ws, payload)
+                await send_json(ws, {"type":"admin_duel_coupon_grant_result", "request_id":str(payload.get("request_id", "")), "ok":False, "message":"운영자센터를 새로고침하고 보상 발송에서 꽃쿠폰을 선택해주세요."})
 
             elif msg_type == "admin_reward_history":
                 await handle_admin_reward_history(ws, payload)
