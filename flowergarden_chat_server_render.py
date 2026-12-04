@@ -7170,6 +7170,18 @@ _DUEL_RANK_CATEGORIES = ('team', 'wins', 'score')
 _DUEL_LIKE_REWARD = 1
 _DUEL_MATCH_REWARD = 1  # 1판당 1장 / 하루 상한 없음
 _DUEL_LIKE_DAILY_MIN_MATCHES = 3
+_DUEL_EXCHANGE_ENABLED = os.getenv('DUEL_EXCHANGE_ENABLED', '1') == '1'
+_DUEL_EXCHANGE_CATALOG = {
+    'jade_pearl_flower': ('비취진주꽃', 300),
+    'snow_sunset_flower': ('눈꽃노을', 100),
+    'black_moon_flower': ('검은달꽃', 300),
+    'crimson_sky_flower': ('붉은하늘꽃', 180),
+    'star_lantern_iris': ('성등아이리스', 180),
+    'pink_crystal_flower': ('분홍수정꽃', 180),
+    'night_star_orchid': ('밤별난초', 300),
+    'blue_bell_flower': ('푸른종꽃', 100),
+}
+_DUEL_EXCHANGE_SEED_COUNT = 3
 _duel_db_ready = False
 
 
@@ -7241,6 +7253,18 @@ def ensure_duel_database():
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     PRIMARY KEY(user_id,day_key,category)
                 )''')
+                cur.execute('''CREATE TABLE IF NOT EXISTS duel_flower_exchanges (
+                    delivery_id BIGSERIAL PRIMARY KEY,
+                    user_id VARCHAR(80) NOT NULL REFERENCES gardener_accounts(user_id) ON DELETE CASCADE,
+                    flower_id VARCHAR(100) NOT NULL,
+                    coupon_cost INTEGER NOT NULL CHECK (coupon_cost > 0),
+                    seed_count INTEGER NOT NULL CHECK (seed_count = 3),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    delivered_at TIMESTAMPTZ NULL,
+                    UNIQUE(user_id, flower_id)
+                )''')
+                cur.execute('''CREATE INDEX IF NOT EXISTS duel_flower_exchanges_pending_idx
+                    ON duel_flower_exchanges(user_id, delivery_id) WHERE delivered_at IS NULL''')
         print('[장미 대결 DB] 경기·랭킹·쿠폰 원장 안전 점검 완료')
         return True
     except Exception as exc:
@@ -7401,6 +7425,106 @@ def _duel_like(uid,category):
     return {'ok':True,'category':category,'awarded':awarded>0,
             'balance':balance,'liked_today':[c in all_liked for c in _DUEL_RANK_CATEGORIES],
             'message':'좋아요 완료!' if awarded else '오늘 이미 좋아요 보상을 받았어요.'}
+
+
+def _duel_exchange_is_open():
+    return _DUEL_EXCHANGE_ENABLED
+
+
+def _duel_exchange_list(uid):
+    # 스위치를 다시 꺼도 이전 결제의 미수령 씨앗은 복구 가능.
+    with get_account_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute('''SELECT delivery_id,flower_id,seed_count,delivered_at IS NOT NULL
+                FROM duel_flower_exchanges WHERE user_id=%s ORDER BY delivery_id''', (uid,))
+            rows = cur.fetchall()
+            balance = _duel_balance_in_transaction(cur,uid)
+    return {'ok':True,'enabled':_duel_exchange_is_open(),'balance':balance,
+            'owned_flower_ids':[str(r[1]) for r in rows],
+            'pending':[{'delivery_id':str(r[0]),'flower_id':str(r[1]),'seed_count':int(r[2])}
+                       for r in rows if not r[3]]}
+
+
+def _duel_exchange_buy(uid, flower_id):
+    # 요청자가 넘긴 가격·수량은 사용하지 않는다. 고정된 서버 카탈로그로 검증한다.
+    if not isinstance(flower_id,str) or flower_id not in _DUEL_EXCHANGE_CATALOG:
+        return {'ok':False,'message':'교환 대상 꽃을 확인해주세요.'}
+    name,cost = _DUEL_EXCHANGE_CATALOG[flower_id]
+    with get_account_db_connection() as conn:
+        with conn.cursor() as cur:
+            # 동일 계정의 교환 요청 직렬화. 잔액 차감도 DB의 조건부 UPDATE로 검증.
+            cur.execute('SELECT level FROM gardener_accounts WHERE user_id=%s FOR UPDATE',(uid,))
+            account=cur.fetchone()
+            if account is None:
+                return {'ok':False,'message':'정원사 계정을 확인해주세요.'}
+            cur.execute('''SELECT delivery_id,seed_count,delivered_at IS NOT NULL
+                FROM duel_flower_exchanges WHERE user_id=%s AND flower_id=%s''',(uid,flower_id))
+            existing=cur.fetchone()
+            if existing is not None:
+                # 같은 꽃 재요청은 이전 교환의 응답만 재전송. 절대로 다시 차감하지 않는다.
+                return {'ok':True,'already_exchanged':True,'flower_id':flower_id,
+                        'delivery_id':str(existing[0]),'seed_count':int(existing[1]),
+                        'delivered':bool(existing[2]),'balance':_duel_balance_in_transaction(cur,uid),
+                        'message':'이미 교환한 꽃이에요.'}
+            if not _duel_exchange_is_open():
+                return {'ok':False,'message':'꽃쿠폰 교환소는 준비 중이에요.'}
+            if int(account[0]) < 10:
+                return {'ok':False,'message':'Lv.10부터 이용할 수 있어요.'}
+            cur.execute('''UPDATE duel_coupon_wallets SET balance=balance-%s,updated_at=NOW()
+                WHERE user_id=%s AND balance >= %s RETURNING balance''',(cost,uid,cost))
+            wallet=cur.fetchone()
+            if wallet is None:
+                return {'ok':False,'balance':_duel_balance_in_transaction(cur,uid),'message':'꽃쿠폰이 부족해요.'}
+            # INSERT 실패 시 연결 컨텍스트가 차감도 함께 롤백한다.
+            cur.execute('''INSERT INTO duel_flower_exchanges(user_id,flower_id,coupon_cost,seed_count)
+                VALUES(%s,%s,%s,%s) RETURNING delivery_id''',(uid,flower_id,cost,_DUEL_EXCHANGE_SEED_COUNT))
+            delivery=cur.fetchone()
+            if delivery is None:
+                raise RuntimeError('exchange_delivery_not_created')
+            result={'ok':True,'already_exchanged':False,'flower_id':flower_id,
+                    'delivery_id':str(delivery[0]),'seed_count':_DUEL_EXCHANGE_SEED_COUNT,
+                    'delivered':False,'balance':int(wallet[0]),'message':f'{name} 씨앗 3개 교환 완료!'}
+    # DB 커밋에 성공한 뒤에만 성공 응답.
+    return result
+
+
+def _duel_exchange_ack(uid, delivery_id):
+    # 클라이언트가 씨앗/해금/수령 ID를 같은 세이브에 영구 저장한 뒤에만 호출할 계약.
+    if not isinstance(delivery_id,str) or not re.fullmatch(r'[1-9][0-9]{0,18}',delivery_id):
+        return {'ok':False,'message':'교환 수령 번호가 올바르지 않아요.'}
+    numeric_id=int(delivery_id)
+    if numeric_id > 9223372036854775807:
+        return {'ok':False,'message':'교환 수령 번호가 올바르지 않아요.'}
+    with get_account_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute('''UPDATE duel_flower_exchanges SET delivered_at=COALESCE(delivered_at,NOW())
+                WHERE user_id=%s AND delivery_id=%s RETURNING delivery_id''',(uid,numeric_id))
+            received=cur.fetchone()
+    return {'ok':received is not None,'delivery_id':delivery_id}
+
+
+async def handle_duel_exchange(ws,payload,action):
+    if not await require_registered_account(ws):
+        return
+    response_type='duel_exchange_'+action+'_result'
+    if not _duel_db_ready:
+        await send_json(ws,{'type':response_type,'ok':False,'message':'꽃쿠폰 서버가 준비되지 않았어요.'})
+        return
+    uid=str(clients[ws].get('account_user_id',''))
+    try:
+        if action=='list':
+            data=await asyncio.to_thread(_duel_exchange_list,uid)
+        elif action=='buy':
+            data=await asyncio.to_thread(_duel_exchange_buy,uid,payload.get('flower_id'))
+        elif action=='ack':
+            data=await asyncio.to_thread(_duel_exchange_ack,uid,payload.get('delivery_id'))
+        else:
+            return
+        await send_json(ws,dict(type=response_type,**data))
+    except Exception as exc:
+        print('[꽃쿠폰 교환 오류]',type(exc).__name__,str(exc)[:200])
+        await send_json(ws,{'type':response_type,'ok':False,
+            'message':'교환 처리 상태를 확인하지 못했어요. 다시 조회해주세요.'})
 
 
 async def handle_duel_wallet(ws,_payload):
@@ -7982,6 +8106,9 @@ async def handle_client(ws):
 
             elif msg_type == "together_garden_harvest":
                 await handle_together_garden_harvest(ws, payload)
+
+            elif msg_type in ("duel_exchange_list", "duel_exchange_buy", "duel_exchange_ack"):
+                await handle_duel_exchange(ws, payload, msg_type.rsplit("_", 1)[1])
 
             elif msg_type == "duel_wallet":
                 await handle_duel_wallet(ws, payload)
