@@ -1,3 +1,4 @@
+# 2026-12-04: 장미 대결 회차 정산 + 꽃쿠폰 교환소 운영 연동.
 # 2026-10-26 친구 응원 가오픈 테스트 서버 후보 (자동 배포 금지)
 # - 현재 main(서버 정상본 SHA 7ec0ba25)을 토대로 응원 기능만 추가.
 # - 2026-11-09 05:00 KST 이전에는 서버 환경변수로 지정한 테스트 정원번호끼리만 허용.
@@ -7182,6 +7183,12 @@ _DUEL_EXCHANGE_CATALOG = {
     'blue_bell_flower': ('푸른종꽃', 100),
 }
 _DUEL_EXCHANGE_SEED_COUNT = 3
+# 배포 이후 새로 기록되는 정상 경기만 회차 보상 대상. 별도 공개일 설정 없음.
+_DUEL_SETTLEMENT_LOCK = 120261201
+_DUEL_SEASON_RANK_REWARDS = (100, 70, 50)
+_DUEL_SEASON_TEAM_WIN = 10
+_DUEL_SEASON_TEAM_LOSS = 3
+_DUEL_SEASON_TEAM_DRAW = 5
 _duel_db_ready = False
 
 
@@ -7265,6 +7272,24 @@ def ensure_duel_database():
                 )''')
                 cur.execute('''CREATE INDEX IF NOT EXISTS duel_flower_exchanges_pending_idx
                     ON duel_flower_exchanges(user_id, delivery_id) WHERE delivered_at IS NULL''')
+                cur.execute('''ALTER TABLE duel_player_results
+                    ADD COLUMN IF NOT EXISTS completed_normally BOOLEAN NOT NULL DEFAULT TRUE''')
+                cur.execute('''ALTER TABLE duel_player_results
+                    ADD COLUMN IF NOT EXISTS settlement_eligible BOOLEAN NOT NULL DEFAULT FALSE''')
+                cur.execute('''CREATE TABLE IF NOT EXISTS duel_season_settlements (
+                    season_key VARCHAR(10) PRIMARY KEY,
+                    red_wins BIGINT NOT NULL,
+                    blue_wins BIGINT NOT NULL,
+                    settled_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )''')
+                cur.execute('''CREATE TABLE IF NOT EXISTS duel_season_awards (
+                    season_key VARCHAR(10) NOT NULL REFERENCES duel_season_settlements(season_key),
+                    user_id VARCHAR(80) NOT NULL REFERENCES gardener_accounts(user_id) ON DELETE CASCADE,
+                    category VARCHAR(12) NOT NULL CHECK (category IN ('red','blue','wins','score')),
+                    coupon_amount BIGINT NOT NULL CHECK (coupon_amount > 0),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (season_key,user_id,category)
+                )''')
         print('[장미 대결 DB] 경기·랭킹·쿠폰 원장 안전 점검 완료')
         return True
     except Exception as exc:
@@ -7301,14 +7326,16 @@ def _duel_save_finished_match(match):
     반환값: user_id -> {'coupon_award':int,'coupon_balance':int}
     DB 장애시 예외 발생 → 서버가 지급 성공으로 응답하지 않음.
     '''
-    day_key, season_key = _duel_day_season()
     a,b = match['players']
+    abandoned = match.get('abandoned', set())
     a_score = int(match['score'][a['uid']])
     b_score = int(match['score'][b['uid']])
     winning_faction = a['faction'] if a_score > b_score else (b['faction'] if b_score > a_score else None)
     results = {}
     with get_account_db_connection() as conn:
         with conn.cursor() as cur:
+            cur.execute('SELECT pg_advisory_xact_lock(%s)', (_DUEL_SETTLEMENT_LOCK,))
+            day_key, season_key = _duel_day_season()
             cur.execute('''INSERT INTO duel_match_results
                 (match_id,day_key,season_key,winning_faction)
                 VALUES (%s,%s,%s,%s)
@@ -7321,14 +7348,15 @@ def _duel_save_finished_match(match):
                 uid=p['uid']
                 outcome=('win' if score>opponent_score else
                          'lose' if score<opponent_score else 'draw')
+                eligible = score > 0 and uid not in abandoned
                 if is_new:
                     cur.execute('''INSERT INTO duel_player_results
-                        (match_id,user_id,day_key,season_key,faction,score,outcome,coupon_award)
-                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                        (match_id,user_id,day_key,season_key,faction,score,outcome,coupon_award,completed_normally,settlement_eligible)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                         ON CONFLICT(match_id,user_id) DO NOTHING RETURNING user_id''',
                         (match['id'],uid,day_key,season_key,p['faction'],score,outcome,
-                         _DUEL_MATCH_REWARD if score>0 else 0))
-                    if cur.fetchone() is not None and score>0:
+                         _DUEL_MATCH_REWARD if eligible else 0, uid not in abandoned, eligible))
+                    if cur.fetchone() is not None and eligible:
                         awarded = _duel_credit_in_transaction(cur,uid,
                                 f'match:{match["id"]}:{uid}',_DUEL_MATCH_REWARD,'match')
                     else:
@@ -7340,6 +7368,95 @@ def _duel_save_finished_match(match):
     return results
 
 
+def _duel_team_wins(cur, season, official_only=False):
+    # 기존 진영 승리 집계 유지; 정상 참여자가 없는 경기는 제외.
+    official = ' AND d.settlement_eligible' if official_only else ''
+    cur.execute(f'''SELECT m.winning_faction,COUNT(*) FROM duel_match_results m
+        WHERE m.season_key=%s AND m.winning_faction IS NOT NULL
+        AND EXISTS (SELECT 1 FROM duel_player_results d WHERE d.match_id=m.match_id
+            AND d.completed_normally AND d.score>0{official})
+        GROUP BY m.winning_faction''', (season,))
+    sides = {str(row[0]): int(row[1]) for row in cur.fetchall()}
+    return sides.get('red', 0), sides.get('blue', 0)
+
+
+def _duel_season_rank_rows(cur, season, category, official_only=False):
+    # 화면 랭킹과 지급 순서 동일. 동점은 기존 닉네임/계정 ID 순서.
+    metric = "SUM((d.outcome='win')::integer)" if category == 'wins' else 'SUM(d.score)'
+    official = ' AND d.settlement_eligible' if official_only else ''
+    cur.execute(f'''SELECT d.user_id,a.nickname,{metric}::bigint AS metric
+        FROM duel_player_results d JOIN gardener_accounts a ON a.user_id=d.user_id
+        WHERE d.season_key=%s AND d.completed_normally AND d.score>0{official}
+        GROUP BY d.user_id,a.nickname HAVING {metric}>0
+        ORDER BY metric DESC,a.nickname ASC,d.user_id ASC LIMIT 3''', (season,))
+    return cur.fetchall()
+
+
+def _duel_credit_season_award(cur, season, uid, category, amount):
+    # 정산 원장과 지갑은 같은 트랜잭션에서 변경. 중복 보상 차단.
+    if amount <= 0:
+        return
+    cur.execute('''INSERT INTO duel_season_awards(season_key,user_id,category,coupon_amount)
+        VALUES(%s,%s,%s,%s) ON CONFLICT(season_key,user_id,category) DO NOTHING
+        RETURNING coupon_amount''', (season,uid,category,amount))
+    if cur.fetchone() is None:
+        return
+    cur.execute('''INSERT INTO duel_coupon_wallets(user_id,balance,updated_at)
+        VALUES(%s,%s,NOW()) ON CONFLICT(user_id) DO UPDATE SET
+        balance=duel_coupon_wallets.balance+EXCLUDED.balance, updated_at=NOW()''', (uid,amount))
+
+
+def _duel_team_rate(red, blue, faction):
+    if red == blue:
+        return _DUEL_SEASON_TEAM_DRAW
+    return _DUEL_SEASON_TEAM_WIN if faction == ('red' if red > blue else 'blue') else _DUEL_SEASON_TEAM_LOSS
+
+
+def _duel_settle_closed_seasons():
+    # 서버 재시작/오류 후에도 누락된 종료 회차만 재처리.
+    settled = []
+    with get_account_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute('SELECT pg_advisory_xact_lock(%s)', (_DUEL_SETTLEMENT_LOCK,))
+            _, current = _duel_day_season()
+            cur.execute('''SELECT DISTINCT d.season_key FROM duel_player_results d
+                WHERE d.season_key < %s
+                AND d.completed_normally AND d.score>0 AND d.settlement_eligible
+                AND NOT EXISTS (SELECT 1 FROM duel_season_settlements s WHERE s.season_key=d.season_key)
+                ORDER BY d.season_key''', (current,))
+            seasons = [str(row[0]) for row in cur.fetchall()]
+            for season in seasons:
+                red, blue = _duel_team_wins(cur, season, True)
+                cur.execute('''INSERT INTO duel_season_settlements(season_key,red_wins,blue_wins)
+                    VALUES(%s,%s,%s) ON CONFLICT(season_key) DO NOTHING RETURNING season_key''',
+                    (season,red,blue))
+                if cur.fetchone() is None:
+                    continue
+                cur.execute('''SELECT user_id,faction,COUNT(*) FROM duel_player_results
+                    WHERE season_key=%s AND completed_normally AND score>0 AND settlement_eligible
+                    GROUP BY user_id,faction ORDER BY user_id,faction''', (season,))
+                for uid, faction, count in cur.fetchall():
+                    _duel_credit_season_award(cur,season,uid,faction,int(count)*_duel_team_rate(red,blue,faction))
+                for category in ('wins','score'):
+                    for i, (uid, _, _) in enumerate(_duel_season_rank_rows(cur,season,category,True)):
+                        _duel_credit_season_award(cur,season,uid,category,_DUEL_SEASON_RANK_REWARDS[i])
+                settled.append(season)
+    return settled
+
+
+async def _duel_settlement_loop():
+    # 오전 5시 경계 후 첫 검사에서 정산. 실패 시 30초 후 재시도.
+    while True:
+        try:
+            if _duel_db_ready:
+                settled = await asyncio.to_thread(_duel_settle_closed_seasons)
+                if settled:
+                    print('[장미 대결 정산 완료]', ', '.join(settled))
+        except Exception as exc:
+            print('[장미 대결 정산 오류]',type(exc).__name__,str(exc)[:240])
+        await asyncio.sleep(30)
+
+
 def _duel_wallet_snapshot(uid):
     with get_account_db_connection() as conn:
         with conn.cursor() as cur:
@@ -7348,7 +7465,7 @@ def _duel_wallet_snapshot(uid):
                 COUNT(*) FILTER(WHERE outcome='win'),
                 COUNT(*) FILTER(WHERE outcome='lose'),
                 COUNT(*) FILTER(WHERE outcome='draw')
-                FROM duel_player_results WHERE user_id=%s''',(uid,))
+                FROM duel_player_results WHERE user_id=%s AND completed_normally''',(uid,))
             counts=cur.fetchone() or (0,0,0)
     return {'balance':balance,'wins':int(counts[0] or 0),
             'losses':int(counts[1] or 0),'draws':int(counts[2] or 0)}
@@ -7366,27 +7483,13 @@ def _duel_ranking_snapshot(uid, requested_season=''):
         season = requested_season
     with get_account_db_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute('''SELECT winning_faction,COUNT(*) FROM duel_match_results
-                WHERE season_key=%s AND winning_faction IS NOT NULL
-                GROUP BY winning_faction''',(season,))
-            sides={str(row[0]):int(row[1]) for row in cur.fetchall()}
-            cur.execute('''SELECT a.nickname,
-                    COALESCE(SUM((d.outcome='win')::integer),0)::bigint AS wins
-                FROM duel_player_results d JOIN gardener_accounts a
-                  ON a.user_id=d.user_id
-                WHERE d.season_key=%s
-                GROUP BY d.user_id,a.nickname
-                HAVING SUM((d.outcome='win')::integer) > 0
-                ORDER BY wins DESC,a.nickname ASC,d.user_id ASC LIMIT 3''',(season,))
-            top_wins=[{'nickname':str(r[0]),'wins':int(r[1])} for r in cur.fetchall()]
-            cur.execute('''SELECT a.nickname,SUM(d.score)::bigint AS points
-                FROM duel_player_results d JOIN gardener_accounts a
-                  ON a.user_id=d.user_id
-                WHERE d.season_key=%s
-                GROUP BY d.user_id,a.nickname
-                HAVING SUM(d.score) > 0
-                ORDER BY points DESC,a.nickname ASC,d.user_id ASC LIMIT 3''',(season,))
-            top_scores=[{'nickname':str(r[0]),'score':int(r[1])} for r in cur.fetchall()]
+            official = True  # 정산과 화면 랭킹의 대상 일치; 이전 테스트 기록 제외
+            red, blue = _duel_team_wins(cur,season,official)
+            sides = {'red':red,'blue':blue}
+            top_wins=[{'nickname':str(r[1]),'wins':int(r[2])}
+                for r in _duel_season_rank_rows(cur,season,'wins',official)]
+            top_scores=[{'nickname':str(r[1]),'score':int(r[2])}
+                for r in _duel_season_rank_rows(cur,season,'score',official)]
             cur.execute('''SELECT category FROM duel_ranking_likes
                 WHERE user_id=%s AND day_key=%s''',(uid,day))
             likes={str(r[0]) for r in cur.fetchall()}
@@ -7407,7 +7510,7 @@ def _duel_like(uid,category):
             if account is None or int(account[0]) < 10:
                 return {'ok':False,'category':category,'message':'Lv.10부터 참여할 수 있어요.'}
             cur.execute('''SELECT COUNT(*) FROM duel_player_results
-                WHERE user_id=%s AND day_key=%s AND score>0''',(uid,day))
+                WHERE user_id=%s AND day_key=%s AND score>0 AND completed_normally''',(uid,day))
             n=int(cur.fetchone()[0])
             if n < _DUEL_LIKE_DAILY_MIN_MATCHES:
                 return {'ok':False,'category':category,'matches_today':n,
@@ -7781,7 +7884,7 @@ class _RoseDuelService:
         match = dict(id=mid, players=(a,b), start=now,
                      start_wall=datetime.now(timezone.utc),
                      score={a['uid']:0,b['uid']:0}, actions=set(), pending=set(),
-                     npc_next=npc_next)
+                     npc_next=npc_next, abandoned=set())
         self.matches[mid] = match
         for p in (a,b):
             if p['ws'] is not None:
@@ -7852,7 +7955,7 @@ class _RoseDuelService:
         if m is None or self.active.get(uid) != mid:
             return
         p = next((x for x in m['players'] if x['uid']==uid),None)
-        if p is None or p['ws'] is not ws:
+        if p is None or p['ws'] is not ws or uid in m.get('abandoned',set()):
             return
         if not isinstance(action_id,str) or not action_id or len(action_id)>180:
             return
@@ -7876,7 +7979,7 @@ class _RoseDuelService:
                 verified = await asyncio.to_thread(
                     _duel_recent_real_harvest,uid,key[1],count,m['start_wall'])
                 if verified:
-                    if key not in m['actions']:
+                    if self.matches.get(mid) is m and uid not in m.get('abandoned',set()) and key not in m['actions']:
                         m['actions'].add(key)
                         m['score'][uid] += count
                         await self._broadcast(mid)
@@ -7923,12 +8026,23 @@ class _RoseDuelService:
         p = self.waiting.get(uid)
         if p is not None and p['ws'] is ws:
             self.waiting.pop(uid,None)
+        mid = self.active.get(uid)
+        match = self.matches.get(mid)
+        if match and time.monotonic()-match['start'] < _DUEL_PLAY_SEC:
+            if any(p['uid']==uid and p['ws'] is ws for p in match['players']):
+                match.setdefault('abandoned',set()).add(uid)
 
     def disconnect(self,ws):
         for uid,p in list(self.waiting.items()):
             if p['ws'] is ws:
                 self.waiting.pop(uid,None)
-        # 진행 중 게임은 3분 종료까지 유지, 재화 지급 없음.
+        # 종료까지 경기는 유지하되 이탈자는 보상·개인랭킹 제외.
+        for match in self.matches.values():
+            if time.monotonic()-match['start'] >= _DUEL_PLAY_SEC:
+                continue
+            for p in match['players']:
+                if p['ws'] is ws:
+                    match.setdefault('abandoned',set()).add(p['uid'])
 
 
 rose_duel_service = _RoseDuelService()
@@ -8277,9 +8391,11 @@ async def main():
             admin_console_loop()
         )
 
+        settlement_task = asyncio.create_task(_duel_settlement_loop())
         try:
             await asyncio.Future()
         finally:
+            settlement_task.cancel()
             console_task.cancel()
 
 
