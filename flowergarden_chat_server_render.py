@@ -5292,6 +5292,58 @@ async def handle_admin_reward_send(ws, payload: dict):
     )
 
 
+def _admin_grant_duel_coupon(uid, amount, request_id, note):
+    # 기존 운영자 인증을 거친 단일 계정 지급. 원장과 지갑의 변경을 원자적으로 처리.
+    with get_account_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute('SELECT nickname,garden_number FROM gardener_accounts WHERE user_id=%s FOR KEY SHARE', (uid,))
+            account = cur.fetchone()
+            if account is None:
+                return {'ok':False,'message':'등록된 정원사 계정을 찾을 수 없어요.'}
+            cur.execute('''INSERT INTO duel_admin_coupon_grants(request_id,user_id,coupon_amount,note)
+                VALUES(%s,%s,%s,%s) ON CONFLICT(request_id) DO NOTHING RETURNING request_id''',
+                (request_id,uid,amount,note))
+            if cur.fetchone() is None:
+                cur.execute('SELECT user_id,coupon_amount,note FROM duel_admin_coupon_grants WHERE request_id=%s', (request_id,))
+                old = cur.fetchone()
+                if old is None or (str(old[0]),int(old[1]),str(old[2])) != (uid,amount,note):
+                    return {'ok':False,'message':'지급 요청 번호가 다른 지급 기록과 충돌했어요.'}
+                duplicate = True
+            else:
+                duplicate = False
+                cur.execute('''INSERT INTO duel_coupon_wallets(user_id,balance,updated_at)
+                    VALUES(%s,%s,NOW()) ON CONFLICT(user_id) DO UPDATE SET
+                    balance=duel_coupon_wallets.balance+EXCLUDED.balance,updated_at=NOW()''', (uid,amount))
+            balance = _duel_balance_in_transaction(cur,uid)
+    return {'ok':True,'duplicate':duplicate,'balance':balance,'amount':amount,
+            'nickname':str(account[0]),'garden_number':str(account[1]).strip(),
+            'message':'이미 지급된 요청이에요.' if duplicate else '꽃쿠폰 지급 완료'}
+
+
+async def handle_admin_duel_coupon_grant(ws, payload):
+    if not await require_admin_auth(ws):
+        return
+    request_id = str(payload.get('request_id','')).strip().lower()
+    uid = str(payload.get('target_user_id','')).strip()
+    note = str(payload.get('note','')).strip()
+    amount = payload.get('amount')
+    result = {'type':'admin_duel_coupon_grant_result','request_id':request_id}
+    if not _duel_db_ready:
+        await send_json(ws,dict(result,ok=False,retry=True,message='꽃쿠폰 DB가 준비되지 않았어요.'))
+        return
+    if (not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',request_id)
+        or not uid or len(uid)>80 or type(amount) is not int or not 1<=amount<=1000000
+        or not note or len(note)>200):
+        await send_json(ws,dict(result,ok=False,message='대상, 지급 수량, 사유 및 요청 번호를 확인해주세요.'))
+        return
+    try:
+        response = await asyncio.to_thread(_admin_grant_duel_coupon,uid,amount,request_id,note)
+        await send_json(ws,dict(result,**response))
+    except Exception as exc:
+        print('[운영자 꽃쿠폰 지급 오류]',type(exc).__name__,str(exc)[:180])
+        await send_json(ws,dict(result,ok=False,retry=True,message='지급 결과를 확인하지 못했어요. 같은 요청 번호로 다시 확인해주세요.'))
+
+
 async def handle_operator_reward_inbox(ws, _payload: dict):
     if not await require_registered_account(ws):
         return
@@ -7282,6 +7334,13 @@ def ensure_duel_database():
                     blue_wins BIGINT NOT NULL,
                     settled_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 )''')
+                cur.execute('''CREATE TABLE IF NOT EXISTS duel_admin_coupon_grants (
+                    request_id VARCHAR(36) PRIMARY KEY,
+                    user_id VARCHAR(80) NOT NULL REFERENCES gardener_accounts(user_id) ON DELETE CASCADE,
+                    coupon_amount INTEGER NOT NULL CHECK (coupon_amount BETWEEN 1 AND 1000000),
+                    note VARCHAR(200) NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )''')
                 cur.execute('''CREATE TABLE IF NOT EXISTS duel_season_awards (
                     season_key VARCHAR(10) NOT NULL REFERENCES duel_season_settlements(season_key),
                     user_id VARCHAR(80) NOT NULL REFERENCES gardener_accounts(user_id) ON DELETE CASCADE,
@@ -8184,6 +8243,9 @@ async def handle_client(ws):
 
             elif msg_type == "admin_reward_send":
                 await handle_admin_reward_send(ws, payload)
+
+            elif msg_type == "admin_duel_coupon_grant":
+                await handle_admin_duel_coupon_grant(ws, payload)
 
             elif msg_type == "admin_reward_history":
                 await handle_admin_reward_history(ws, payload)

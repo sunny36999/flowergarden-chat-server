@@ -48,15 +48,11 @@
     .badge.scheduled{background:#e8efff;color:#435f96}
     .badge.expired,.badge.stopped{background:#f5e5e2;color:#934b45}
     .coupon-actions{display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap}
-    .beta-row{display:grid;grid-template-columns:1.2fr .9fr .55fr 1fr auto;gap:9px;align-items:center;padding:12px 3px;border-bottom:1px solid #eee7da}
-    .beta-row:last-child{border-bottom:0}
-    .beta-summary{padding:10px 0 4px;font-weight:800;color:#5f574e}
-    .badge.warn{background:#fff0d6;color:#8b5d17}
     .coupon-period-custom{margin-top:10px}
     @media(max-width:760px){
       .reward-grid{grid-template-columns:repeat(2,minmax(120px,1fr))}
       .user-row{grid-template-columns:1fr 1fr}.user-row button{grid-column:1/-1}
-      .history-row{grid-template-columns:1fr}.coupon-row{grid-template-columns:1fr}.beta-row{grid-template-columns:1fr 1fr}.beta-row .beta-wide{grid-column:1/-1}.coupon-actions{justify-content:flex-start}.wrap{padding:18px 10px 40px}
+      .history-row{grid-template-columns:1fr}.coupon-row{grid-template-columns:1fr}.coupon-actions{justify-content:flex-start}.wrap{padding:18px 10px 40px}
     }
   </style>
 </head>
@@ -118,6 +114,7 @@
         <div class="reward-box"><label>⏩ 대기패스권</label><input id="wait_passes" type="number" min="0" value="10"></div>
         <div class="reward-box"><label>🎲 랜덤 씨앗쿠폰</label><input id="random_seed_coupons" type="number" min="0" value="0"></div>
         <div class="reward-box"><label>🌱 지정 씨앗쿠폰</label><input id="choice_seed_coupons" type="number" min="0" value="0"></div>
+        <div class="reward-box"><label>🥚 펫 알</label><input id="pet_eggs" type="number" min="0" value="0"></div>
       </div>
 
       <div style="margin-top:12px"><label>메모 (선택)</label><textarea id="note" maxlength="120" placeholder="예: 9/18 테스터 감사선물"></textarea></div>
@@ -126,6 +123,22 @@
         <button class="danger" id="sendBtn">🎁 보상 보내기</button>
       </div>
       <div class="message" id="sendMsg"></div>
+    </div>
+
+    <div class="card" id="flowerCouponCard">
+      <div class="section-title">🌸 꽃쿠폰 지급</div>
+      <div class="small">경쟁 시스템 전용 꽃쿠폰입니다. 선택한 유저 한 명의 서버 잔액에 즉시 반영됩니다.</div>
+      <div class="row" style="margin-top:14px">
+        <div class="grow"><label>지급 대상 (아래 유저 찾기에서 선택)</label><div class="selected" id="flowerCouponTarget">먼저 유저를 선택하세요.</div></div>
+        <div class="grow"><label for="flowerCouponAmount">꽃쿠폰 수량</label><input id="flowerCouponAmount" type="number" min="1" max="1000000" step="1" value="0"></div>
+      </div>
+      <div style="margin-top:12px"><label for="flowerCouponNote">지급 사유</label><input id="flowerCouponNote" maxlength="200" placeholder="예: 교환소 작동 확인"></div>
+      <div class="notice" id="flowerCouponPending" style="margin-top:12px;white-space:pre-wrap;overflow-wrap:anywhere" hidden></div>
+      <div class="row" style="margin-top:12px;justify-content:flex-end">
+        <button class="plain" id="flowerCouponRetry" hidden disabled>미확인 지급 결과 재확인</button>
+        <button class="danger" id="flowerCouponGrant" disabled>🌸 꽃쿠폰 지급</button>
+      </div>
+      <div class="message" id="flowerCouponMsg" role="status" style="white-space:pre-wrap"></div>
     </div>
 
     <div class="card">
@@ -143,7 +156,7 @@
       <div class="row" style="margin-top:14px">
         <div class="grow">
           <label>쿠폰 코드</label>
-          <input id="couponCode" maxlength="32" placeholder="예: FLOWER-THANKS">
+          <input id="couponCode" maxlength="32" placeholder="예: A7K3P9">
         </div>
         <button class="plain" id="couponGenerateBtn">자동 생성</button>
         <div class="grow">
@@ -184,6 +197,7 @@
         <div class="reward-box"><label>⏩ 대기패스권</label><input id="coupon_wait_passes" type="number" min="0" value="0"></div>
         <div class="reward-box"><label>🎲 랜덤 씨앗쿠폰</label><input id="coupon_random_seed_coupons" type="number" min="0" value="0"></div>
         <div class="reward-box"><label>🌱 지정 씨앗쿠폰</label><input id="coupon_choice_seed_coupons" type="number" min="0" value="0"></div>
+        <div class="reward-box"><label>🥚 펫 알</label><input id="coupon_pet_eggs" type="number" min="0" value="0"></div>
       </div>
 
       <div style="margin-top:12px">
@@ -225,22 +239,6 @@
       </div>
     </div>
 
-    <div class="card">
-      <div class="top-actions">
-        <div>
-          <div class="section-title">🧹 베타 잔존 의심 계정</div>
-          <div class="small">2026-10-01 00:00(KST) 이후 서버 갱신 기록이 없는 계정만 표시합니다. 자동 삭제하지 않습니다.</div>
-        </div>
-        <button class="plain" id="betaCandidatesBtn">목록 불러오기</button>
-      </div>
-      <div class="warning" style="margin-top:10px">
-        ⚠ 이 목록은 베타 계정으로 확정된 목록이 아니라 정리 후보입니다. 정원번호와 닉네임을 확인한 뒤 필요한 계정만 별도로 삭제하세요.
-      </div>
-      <div class="result" id="betaCandidateResults" style="margin-top:12px">
-        <div class="small" style="padding:12px 0">버튼을 누르면 후보 목록을 불러옵니다.</div>
-      </div>
-    </div>
-
     <div class="notice">
       🎟 새 쿠폰을 만들 때마다 APK를 다시 올릴 필요는 없습니다. 서버에 쿠폰이 저장되며, 쿠폰 입력 기능이 들어간 게임 버전에서는 새 코드도 바로 사용할 수 있습니다.
     </div>
@@ -252,9 +250,18 @@ const SERVER_URL = "wss://flowergarden-chat-server.onrender.com";
 let ws = null;
 let loggedIn = false;
 let selectedUser = null;
+const flowerCouponStorageKey = "flowergarden_admin_duel_pending_v1";
+let flowerCouponPending = null;
+let flowerCouponBusy = false;
+let flowerCouponTimer = null;
+let flowerCouponStorageOK = true;
+try {
+  const saved = localStorage.getItem(flowerCouponStorageKey);
+  if(saved) flowerCouponPending = JSON.parse(saved);
+} catch { flowerCouponStorageOK = false; }
 
 const $ = id => document.getElementById(id);
-const rewardKeys = ["king_water_drops","water_drops","gold","lottery_tickets","wait_passes","random_seed_coupons","choice_seed_coupons"];
+const rewardKeys = ["king_water_drops","water_drops","gold","lottery_tickets","wait_passes","random_seed_coupons","choice_seed_coupons","pet_eggs"];
 
 function setConnection(ok, text){
   $("connDot").className = "dot " + (ok ? "ok" : "bad");
@@ -274,6 +281,7 @@ function connect(){
   ws.onclose=()=>{
     setConnection(false,"연결 끊김");
     loggedIn=false; $("app").classList.add("hidden"); $("loginCard").classList.remove("hidden");
+    stopFlowerCouponWait();
     setTimeout(connect,3000);
   };
   ws.onerror=()=>setConnection(false,"연결 오류");
@@ -293,15 +301,13 @@ function handleMessage(p){
       loadHistory();
       loadCoupons();
       searchUsers("");
+      updateFlowerCouponUI();
     }else{
       msg("loginMsg",p.message||"로그인에 실패했습니다.",false);
     }
   }
   else if(p.type==="admin_user_search_result"){
     renderUsers(p.users||[]);
-  }
-  else if(p.type==="admin_beta_candidates_result"){
-    renderBetaCandidates(p.items||[],Number(p.total_count||0),p.cutoff_text||"2026-10-01 00:00 KST",!!p.ok);
   }
   else if(p.type==="admin_reward_send_result"){
     $("sendBtn").disabled=false;
@@ -332,7 +338,17 @@ function handleMessage(p){
     msg("couponMsg",p.message||"",!!p.ok);
     loadCoupons();
   }
+  else if(p.type==="admin_duel_coupon_grant_result"){
+    handleFlowerCouponResult(p);
+  }
+  else if(p.type==="error" && flowerCouponPending && flowerCouponBusy){
+    stopFlowerCouponWait();
+    msg("flowerCouponMsg","서버 응답 오류: 배포 상태 확인 후 같은 요청을 재확인하세요.",false);
+  }
   else if(p.type==="admin_auth_required"){
+    loggedIn=false;
+    stopFlowerCouponWait();
+    $("app").classList.add("hidden"); $("loginCard").classList.remove("hidden");
     alert("운영자 로그인이 만료되었습니다. 다시 로그인해주세요.");
   }
 }
@@ -359,45 +375,6 @@ function renderUsers(users){
     row.append(a,b,c,btn); root.appendChild(row);
   });
 }
-function loadBetaCandidates(){
-  const root=$("betaCandidateResults");
-  root.innerHTML='<div class="small" style="padding:12px 0">후보 계정을 불러오는 중입니다...</div>';
-  send({type:"admin_beta_candidates",cutoff_iso:"2026-10-01T00:00:00+09:00"});
-}
-function renderBetaCandidates(items,totalCount,cutoffText,ok){
-  const root=$("betaCandidateResults");
-  root.innerHTML="";
-  if(!ok){
-    root.innerHTML='<div class="small badtxt" style="padding:12px 0">후보 목록을 불러오지 못했습니다.</div>';
-    return;
-  }
-  const summary=document.createElement("div");
-  summary.className="beta-summary";
-  summary.textContent=`${cutoffText} 이후 갱신 없음 · 총 ${totalCount}개${items.length<totalCount?` (앞 ${items.length}개 표시)`:""}`;
-  root.appendChild(summary);
-  if(!items.length){
-    const empty=document.createElement("div");
-    empty.className="small"; empty.style.padding="12px 0";
-    empty.textContent="조건에 해당하는 계정이 없습니다.";
-    root.appendChild(empty); return;
-  }
-  items.forEach(u=>{
-    const row=document.createElement("div"); row.className="beta-row";
-    const a=document.createElement("div"); a.innerHTML='<div class="strong"></div><div class="small"></div>';
-    a.children[0].textContent=u.nickname||"정원사";
-    a.children[1].textContent=Number(u.duplicate_nickname_count||0)>1?`같은 닉네임 ${u.duplicate_nickname_count}개`:"닉네임 중복 없음";
-    const b=document.createElement("div"); b.innerHTML='<div class="strong"></div><div class="small">정원번호</div>'; b.children[0].textContent=u.garden_number||"-";
-    const c=document.createElement("div"); c.innerHTML=`<div class="strong">Lv.${Number(u.level||0)}</div>`;
-    const d=document.createElement("div"); d.className="beta-wide"; d.innerHTML='<div class="strong"></div><div class="small">마지막 서버 갱신 (KST)</div>'; d.children[0].textContent=u.updated_at_text||"확인 불가";
-    const e=document.createElement("div");
-    if(Number(u.duplicate_nickname_count||0)>1){
-      const badge=document.createElement("span"); badge.className="badge warn"; badge.textContent="중복 닉네임"; e.appendChild(badge);
-    }else{
-      const badge=document.createElement("span"); badge.className="badge expired"; badge.textContent="오래된 계정"; e.appendChild(badge);
-    }
-    row.append(a,b,c,d,e); root.appendChild(row);
-  });
-}
 function updateTargetUI(){
   const kind=$("targetKind").value;
   $("allWarning").classList.toggle("hidden",kind!=="all");
@@ -408,6 +385,72 @@ function updateTargetUI(){
   }else{
     $("selectedUserText").textContent="전체 유저에게 발송됩니다.";
   }
+  updateFlowerCouponUI();
+}
+function updateFlowerCouponUI(){
+  const ready=loggedIn && ws && ws.readyState===WebSocket.OPEN;
+  const target=$("targetKind").value==="user" ? selectedUser : null;
+  $("flowerCouponTarget").textContent=target?`${target.nickname} · 정원번호 ${target.garden_number}`:"아래 유저 찾기에서 한 명을 선택하세요.";
+  $("flowerCouponGrant").disabled=!ready||!target||!flowerCouponStorageOK||!!flowerCouponPending||flowerCouponBusy;
+  $("flowerCouponRetry").hidden=!flowerCouponPending;
+  $("flowerCouponRetry").disabled=!ready||!flowerCouponPending||flowerCouponBusy||!flowerCouponStorageOK;
+  $("flowerCouponPending").hidden=!flowerCouponPending;
+  $("flowerCouponPending").textContent=flowerCouponPending?`미확인 요청: ${flowerCouponPending.label} · ${flowerCouponPending.amount}장\n요청 번호: ${flowerCouponPending.request_id}`:"";
+  if(!flowerCouponStorageOK) msg("flowerCouponMsg","요청 번호를 브라우저에 저장할 수 없습니다. 지급을 중단합니다.",false);
+}
+function stopFlowerCouponWait(){
+  clearTimeout(flowerCouponTimer); flowerCouponTimer=null; flowerCouponBusy=false;
+  updateFlowerCouponUI();
+}
+function saveFlowerCouponPending(){
+  try {
+    if(flowerCouponPending) localStorage.setItem(flowerCouponStorageKey,JSON.stringify(flowerCouponPending));
+    else localStorage.removeItem(flowerCouponStorageKey);
+    return true;
+  } catch { flowerCouponStorageOK=false; return false; }
+}
+function flowerCouponRequestId(){
+  const b=crypto.getRandomValues(new Uint8Array(16)); b[6]=(b[6]&15)|64; b[8]=(b[8]&63)|128;
+  const h=Array.from(b,x=>x.toString(16).padStart(2,"0")).join("");
+  return [h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join("-");
+}
+function transmitFlowerCoupon(){
+  if(!loggedIn||!flowerCouponPending||flowerCouponBusy||!flowerCouponStorageOK) return;
+  const {request_id,target_user_id,amount,note}=flowerCouponPending;
+  flowerCouponBusy=true; updateFlowerCouponUI();
+  try {
+    if(!send({type:"admin_duel_coupon_grant",request_id,target_user_id,amount,note})) throw new Error("서버 연결을 확인하세요.");
+    msg("flowerCouponMsg","꽃쿠폰 지급 결과 확인 중...");
+    flowerCouponTimer=setTimeout(()=>{
+      stopFlowerCouponWait(); msg("flowerCouponMsg","응답이 지연됩니다. 같은 요청 번호로 재확인하세요.",false);
+    },15000);
+  } catch(e) { stopFlowerCouponWait(); msg("flowerCouponMsg","연결 오류: 같은 요청을 재확인하세요.",false); }
+}
+function grantFlowerCoupon(){
+  if(!loggedIn||flowerCouponBusy||flowerCouponPending||!flowerCouponStorageOK) return;
+  if($("targetKind").value!=="user"||!selectedUser||!selectedUser.user_id){msg("flowerCouponMsg","아래 유저 찾기에서 한 명을 선택하세요.",false);return;}
+  const amount=Number($("flowerCouponAmount").value), note=$("flowerCouponNote").value.trim();
+  if(!Number.isInteger(amount)||amount<1||amount>1000000||!note||note.length>200){msg("flowerCouponMsg","수량(1~1,000,000장)과 지급 사유를 확인하세요.",false);return;}
+  const label=`${selectedUser.nickname} (${selectedUser.garden_number})`;
+  if(!confirm(`${label} 계정에 꽃쿠폰 ${amount.toLocaleString()}장을 지급할까요?`))return;
+  flowerCouponPending={request_id:flowerCouponRequestId(),target_user_id:selectedUser.user_id,amount,note,label};
+  if(!saveFlowerCouponPending()){flowerCouponPending=null;updateFlowerCouponUI();return;}
+  transmitFlowerCoupon();
+}
+function handleFlowerCouponResult(p){
+  if(!flowerCouponPending||p.request_id!==flowerCouponPending.request_id)return;
+  stopFlowerCouponWait();
+  if(p.ok){
+    flowerCouponPending=null; saveFlowerCouponPending();
+    $("flowerCouponAmount").value="0"; $("flowerCouponNote").value="";
+    msg("flowerCouponMsg",`${p.nickname} (${p.garden_number}) · ${p.duplicate?"기존 지급 확인":"지급 완료"} ${p.amount}장\n현재 꽃쿠폰 잔액: ${p.balance}장`);
+  }else if(p.retry){
+    msg("flowerCouponMsg",(p.message||"지급 결과 미확인")+" 같은 요청을 재확인하세요.",false);
+  }else{
+    flowerCouponPending=null; saveFlowerCouponPending();
+    msg("flowerCouponMsg",p.message||"지급 실패",false);
+  }
+  updateFlowerCouponUI();
 }
 function rewardPayload(){
   const o={};
@@ -415,7 +458,7 @@ function rewardPayload(){
   return o;
 }
 function rewardSummary(r){
-  const names={king_water_drops:"왕방울",water_drops:"물방울",gold:"G",lottery_tickets:"복권",wait_passes:"대기패스",random_seed_coupons:"랜덤씨앗쿠폰",choice_seed_coupons:"지정씨앗쿠폰"};
+  const names={king_water_drops:"왕방울",water_drops:"물방울",gold:"G",lottery_tickets:"복권",wait_passes:"대기패스",random_seed_coupons:"랜덤씨앗쿠폰",choice_seed_coupons:"지정씨앗쿠폰",pet_eggs:"펫 알"};
   return rewardKeys.filter(k=>Number(r[k]||0)>0).map(k=>k==="gold"?`${Number(r[k]).toLocaleString()}G`:`${names[k]} ${r[k]}`).join(" · ");
 }
 function sendReward(){
@@ -436,7 +479,7 @@ function sendReward(){
   });
 }
 function setPreset(){
-  const vals={king_water_drops:50,water_drops:100,gold:10000,lottery_tickets:10,wait_passes:10,random_seed_coupons:0,choice_seed_coupons:0};
+  const vals={king_water_drops:50,water_drops:100,gold:10000,lottery_tickets:10,wait_passes:10,random_seed_coupons:0,choice_seed_coupons:0,pet_eggs:0};
   rewardKeys.forEach(k=>$(k).value=vals[k]);
 }
 function clearRewards(){ rewardKeys.forEach(k=>$(k).value=0); }
@@ -447,7 +490,7 @@ function couponRewardPayload(){
   return o;
 }
 function setCouponPreset(){
-  const vals={king_water_drops:50,water_drops:100,gold:10000,lottery_tickets:10,wait_passes:10,random_seed_coupons:0,choice_seed_coupons:0};
+  const vals={king_water_drops:50,water_drops:100,gold:10000,lottery_tickets:10,wait_passes:10,random_seed_coupons:0,choice_seed_coupons:0,pet_eggs:0};
   rewardKeys.forEach(k=>$("coupon_"+k).value=vals[k]);
 }
 function clearCouponRewards(){ rewardKeys.forEach(k=>$("coupon_"+k).value=0); }
@@ -455,14 +498,10 @@ function normalizeCouponCode(v){
   return String(v||"").trim().toUpperCase().replace(/\s+/g,"");
 }
 function generateCouponCode(){
-  const d=new Date();
-  const y=d.getFullYear();
-  const m=String(d.getMonth()+1).padStart(2,"0");
-  const day=String(d.getDate()).padStart(2,"0");
   const chars="ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  let tail="";
-  for(let i=0;i<5;i++) tail+=chars[Math.floor(Math.random()*chars.length)];
-  $("couponCode").value=`FLOWER-${y}${m}${day}-${tail}`;
+  let code="";
+  for(let i=0;i<6;i++) code+=chars[Math.floor(Math.random()*chars.length)];
+  $("couponCode").value=code;
 }
 function updateCouponPeriodUI(){
   const custom=$("couponPeriod").value==="custom";
@@ -592,10 +631,11 @@ $("searchBtn").onclick=()=>searchUsers($("searchInput").value.trim());
 $("latestBtn").onclick=()=>{ $("searchInput").value=""; searchUsers(""); };
 $("searchInput").addEventListener("keydown",e=>{if(e.key==="Enter")searchUsers($("searchInput").value.trim())});
 $("sendBtn").onclick=sendReward;
+$("flowerCouponGrant").onclick=grantFlowerCoupon;
+$("flowerCouponRetry").onclick=transmitFlowerCoupon;
 $("presetBtn").onclick=setPreset;
 $("clearBtn").onclick=clearRewards;
 $("historyBtn").onclick=loadHistory;
-$("betaCandidatesBtn").onclick=loadBetaCandidates;
 $("couponPresetBtn").onclick=setCouponPreset;
 $("couponClearBtn").onclick=clearCouponRewards;
 $("couponGenerateBtn").onclick=generateCouponCode;
