@@ -7697,6 +7697,48 @@ import random as _duel_random
 _DUEL_WAIT_SEC = 10
 _DUEL_PLAY_SEC = 180
 _DUEL_LEVEL_GAP = 5
+_DUEL_PET_GRADES = {'N':3, 'R':6, 'SR':10, 'SSR':16, 'UR':25, 'MR':40}
+_DUEL_PET_SPECIES = {'dog','cat','bluebird','fairy','cloudmong','rabbit'}
+_DUEL_COMBO_SECONDS = 10.0
+
+
+def _duel_pet_rates(slots):
+    # 기존 장착 ID 형식과 최대 3슬롯. 서버가 고정 등급표로 계산.
+    # 보유/장착 정보는 기존 로컬 저장 구조를 그대로 사용합니다.
+    if not isinstance(slots, list) or len(slots) > 3:
+        return (0, 0)
+    seen = set()
+    dog = cloud = 0
+    for pet_id in slots:
+        if not isinstance(pet_id, str) or len(pet_id) > 40:
+            continue
+        parts = pet_id.split('_')
+        if len(parts) != 2:
+            continue
+        species, grade = parts[0], parts[1].upper()
+        key = (species, grade)
+        if species not in _DUEL_PET_SPECIES or grade not in _DUEL_PET_GRADES or key in seen:
+            continue
+        seen.add(key)
+        if species == 'dog':
+            dog += _DUEL_PET_GRADES[grade]
+        elif species == 'cloudmong':
+            cloud += _DUEL_PET_GRADES[grade]
+    return min(100, dog), min(100, cloud)
+
+
+def _duel_pet_score(events, rates):
+    # 검증 완료된 실제 수확만. 검증 응답 순서가 바뀌어도 수확 요청 순서로 계산.
+    # 정수 백분율을 누적하여 작은 수확의 소수점 효과를 잃지 않습니다.
+    dog, cloud = rates
+    total = 0
+    previous = None
+    for stamp, sequence, count in sorted(events):
+        combo = cloud if previous is not None and stamp - previous <= _DUEL_COMBO_SECONDS else 0
+        total += count * (100 + dog + combo)
+        previous = stamp
+    return total // 100
+
 def _duel_match_bracket(level):
     """수확 가능한 정원 수가 같은 사람끼리만 대결하게 합니다.
 
@@ -7824,7 +7866,7 @@ class _RoseDuelService:
         except Exception:
             pass
 
-    async def join(self, ws, uid, nickname, level, faction):
+    async def join(self, ws, uid, nickname, level, faction, pet_slots=None):
         if faction not in ('red', 'blue') or level < 10:
             await self._send(ws, {'type':'duel_queue_result','ok':False,
                         'message':'Lv.10부터 진영을 선택해 참가할 수 있어요.'})
@@ -7842,7 +7884,8 @@ class _RoseDuelService:
                              'message':'다른 기기에서 대결을 찾고 있어요.'})
             return
         me = dict(uid=uid, name=nickname, level=level,
-                  faction=faction, ws=ws, queued_at=time.monotonic())
+                  faction=faction, ws=ws, queued_at=time.monotonic(),
+                  pet_rates=_duel_pet_rates(pet_slots))
         possible = [p for p in self.waiting.values()
                     if p['faction'] != faction and p['uid'] != uid
                     and _duel_match_bracket(p['level']) == _duel_match_bracket(level)
@@ -7884,7 +7927,8 @@ class _RoseDuelService:
         match = dict(id=mid, players=(a,b), start=now,
                      start_wall=datetime.now(timezone.utc),
                      score={a['uid']:0,b['uid']:0}, actions=set(), pending=set(),
-                     npc_next=npc_next, abandoned=set())
+                     npc_next=npc_next, abandoned=set(),
+                     pet_events={a['uid']:[], b['uid']:[]}, harvest_sequence=0)
         self.matches[mid] = match
         for p in (a,b):
             if p['ws'] is not None:
@@ -7967,9 +8011,11 @@ class _RoseDuelService:
         if key in m['actions'] or key in m['pending']:
             return
         m['pending'].add(key)
-        asyncio.create_task(self._verify_and_record(mid,uid,key,flower_count))
+        m['harvest_sequence'] += 1
+        event = (time.monotonic(), m['harvest_sequence'], flower_count)
+        asyncio.create_task(self._verify_and_record(mid,uid,key,flower_count,event))
 
-    async def _verify_and_record(self,mid,uid,key,count):
+    async def _verify_and_record(self,mid,uid,key,count,event):
         try:
             for _ in range(12):
                 m = self.matches.get(mid)
@@ -7981,7 +8027,9 @@ class _RoseDuelService:
                 if verified:
                     if self.matches.get(mid) is m and uid not in m.get('abandoned',set()) and key not in m['actions']:
                         m['actions'].add(key)
-                        m['score'][uid] += count
+                        m['pet_events'][uid].append(event)
+                        player = next(p for p in m['players'] if p['uid'] == uid)
+                        m['score'][uid] = _duel_pet_score(m['pet_events'][uid], player.get('pet_rates',(0,0)))
                         await self._broadcast(mid)
                     return
                 await asyncio.sleep(0.5)
@@ -8066,7 +8114,7 @@ async def handle_rose_duel_join(ws,payload):
         await send_json(ws,{'type':'duel_queue_result','ok':False,
                          'message':'정원사 계정 정보를 확인하지 못했어요.'})
         return
-    await rose_duel_service.join(ws,uid,nickname,level,str(payload.get('faction','')))
+    await rose_duel_service.join(ws,uid,nickname,level,str(payload.get('faction','')),payload.get('pet_slots'))
 
 
 async def handle_rose_duel_cancel(ws,payload):
